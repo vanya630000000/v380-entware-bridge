@@ -39,8 +39,11 @@ type Camera struct {
 	ID       uint32 `json:"id"`
 	User     string `json:"user"`
 	Pass     string `json:"pass"`
-	Quality string `json:"quality"` // "sd" or "hd"
-	NoAudio bool   `json:"no_audio"` // if true, request audio off (default: on, matching reference handshake; audio frames are dropped either way)
+	Quality  string `json:"quality"`  // "sd" or "hd"
+	NoAudio  bool   `json:"no_audio"` // if true, request audio off (default: on, matching reference handshake; audio frames are dropped either way)
+	Channels *int   `json:"channels"` // nil or 1 passes the full frame through
+
+	control *cameraControl
 }
 
 func (c *Camera) qualityCode() uint32 {
@@ -63,19 +66,25 @@ type client struct {
 	sink VideoSink
 	log  func(format string, a ...any)
 
-	authTicket uint32
-	sessionID  uint32
-	devVersion uint16
+	authTicket  uint32
+	sessionID   uint32
+	devVersion  uint16
 	commVersion uint16
-	aesKey     [16]byte
+	aesKey      [16]byte
 }
 
 // Run connects and streams until ctx is cancelled, reconnecting on errors.
 func (c *Camera) Run(ctx context.Context, sink VideoSink, logf func(string, ...any)) {
-	cl := &client{cam: c, sink: sink, log: logf}
+	c.reconnect(ctx, logf, func(ctx context.Context) error {
+		return (&client{cam: c, sink: sink, log: logf}).session(ctx)
+	})
+}
+
+func (c *Camera) reconnect(ctx context.Context, logf func(string, ...any), session func(context.Context) error) {
+	logf("[%s] starting: %s:%d id=%d quality=%s", c.Name, c.IP, c.port(), c.ID, c.Quality)
 	for ctx.Err() == nil {
-		if err := cl.session(ctx); err != nil {
-			cl.log("[%s] session ended: %v", c.Name, err)
+		if err := session(ctx); err != nil && ctx.Err() == nil {
+			logf("[%s] session ended: %v", c.Name, err)
 		}
 		select {
 		case <-ctx.Done():
@@ -86,12 +95,15 @@ func (c *Camera) Run(ctx context.Context, sink VideoSink, logf func(string, ...a
 }
 
 func (c *client) session(ctx context.Context) error {
+	dialer := net.Dialer{Timeout: 5 * time.Second}
 	// --- auth (cmd 1167) ---
-	ac, err := net.DialTimeout("tcp", addr(c.cam.IP, c.cam.port()), 5*time.Second)
+	ac, err := dialer.DialContext(ctx, "tcp", addr(c.cam.IP, c.cam.port()))
 	if err != nil {
 		return fmt.Errorf("auth connect: %w", err)
 	}
+	stopAuth := context.AfterFunc(ctx, func() { ac.Close() })
 	ticket, session, ver, err := c.auth(ac)
+	stopAuth()
 	ac.Close()
 	if err != nil {
 		return fmt.Errorf("auth: %w", err)
@@ -100,11 +112,13 @@ func (c *client) session(ctx context.Context) error {
 	c.log("[%s] auth OK ticket=%d (0x%X) deviceVersion=%d", c.cam.Name, ticket, ticket, ver)
 
 	// --- stream login (cmd 301) ---
-	sc, err := net.DialTimeout("tcp", addr(c.cam.IP, c.cam.port()), 5*time.Second)
+	sc, err := dialer.DialContext(ctx, "tcp", addr(c.cam.IP, c.cam.port()))
 	if err != nil {
 		return fmt.Errorf("stream connect: %w", err)
 	}
 	defer sc.Close()
+	stopStream := context.AfterFunc(ctx, func() { sc.Close() })
+	defer stopStream()
 	if tc, ok := sc.(*net.TCPConn); ok {
 		tc.SetNoDelay(true)
 	}
@@ -123,6 +137,10 @@ func (c *client) session(ctx context.Context) error {
 	c.log("[%s] stream started (quality=%s, decrypt=%v, commVersion=%d)",
 		c.cam.Name, c.cam.Quality, c.devVersion > 30, c.commVersion)
 
+	if c.cam.control != nil {
+		detach := c.cam.control.attach(sc)
+		defer detach()
+	}
 	return c.receiveFrames(ctx, sc)
 }
 
@@ -134,8 +152,8 @@ func (c *client) auth(conn net.Conn) (ticket, session uint32, version uint16, er
 	cmd := make([]byte, 520)
 	binary.LittleEndian.PutUint32(cmd[0:], 1167)
 	binary.LittleEndian.PutUint32(cmd[4:], 120) // unknown1 (LAN)
-	cmd[8] = 31                                  // unknown2 (version)
-	binary.LittleEndian.PutUint32(cmd[9:], 1)    // unknown3
+	cmd[8] = 31                                 // unknown2 (version)
+	binary.LittleEndian.PutUint32(cmd[9:], 1)   // unknown3
 	binary.LittleEndian.PutUint32(cmd[13:], c.cam.ID)
 	copyMax(cmd[49:], user, 32)
 	copyMax(cmd[81:], encPw, 64)
@@ -174,8 +192,8 @@ func (c *client) streamLogin(conn net.Conn) error {
 	cmd := make([]byte, 256)
 	binary.LittleEndian.PutUint32(cmd[0:], 301)
 	binary.LittleEndian.PutUint32(cmd[4:], c.cam.ID)
-	binary.LittleEndian.PutUint32(cmd[8:], 0)       // unknown1
-	binary.LittleEndian.PutUint16(cmd[12:], 20)     // unknown2
+	binary.LittleEndian.PutUint32(cmd[8:], 0)   // unknown1
+	binary.LittleEndian.PutUint16(cmd[12:], 20) // unknown2
 	binary.LittleEndian.PutUint32(cmd[14:], c.authTicket)
 	audio := uint32(4097) // on (matches the proven reference handshake)
 	if c.cam.NoAudio {
@@ -222,13 +240,13 @@ func (c *client) receiveFrames(ctx context.Context, conn net.Conn) error {
 	needDecrypt := c.devVersion > 30
 
 	var (
-		frag          []byte
-		frameTotal    uint16
-		nextFragment  uint16
-		frameStart    byte
-		assembling    bool
-		hdr           = make([]byte, 12)
-		payload       = make([]byte, 65536)
+		frag         []byte
+		frameTotal   uint16
+		nextFragment uint16
+		frameStart   byte
+		assembling   bool
+		hdr          = make([]byte, 12)
+		payload      = make([]byte, 65536)
 	)
 
 	for ctx.Err() == nil {

@@ -1,0 +1,50 @@
+#!/bin/sh
+# Entware init script for v380bridge.
+# Install to /opt/etc/init.d/S99v380bridge (chmod +x). Entware runs S* scripts
+# with "start" at boot. Logs go to tmpfs (/tmp) so the router's flash is never
+# written to during normal operation.
+
+NAME=v380bridge
+BIN=/opt/bin/v380bridge
+CONF=/opt/etc/v380bridge/config.json
+PIDFILE=/var/run/${NAME}.pid
+LOG=/tmp/${NAME}.log          # tmpfs (RAM): no flash wear
+LOG_MAX=1048576               # rotate log when it exceeds ~1 MB (RAM only)
+
+is_running() {
+    [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null
+}
+
+start() {
+    if is_running; then
+        echo "$NAME already running (pid $(cat "$PIDFILE"))"
+        return 0
+    fi
+    [ -x "$BIN" ] || { echo "$BIN not found or not executable"; exit 1; }
+    [ -f "$CONF" ] || { echo "$CONF not found"; exit 1; }
+    # keep the RAM log bounded
+    if [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt "$LOG_MAX" ]; then
+        : > "$LOG"
+    fi
+    echo "Starting $NAME..."
+    nohup "$BIN" -config "$CONF" >> "$LOG" 2>&1 &
+    echo $! > "$PIDFILE"
+}
+
+stop() {
+    if is_running; then
+        echo "Stopping $NAME..."
+        kill "$(cat "$PIDFILE")" 2>/dev/null
+        sleep 1
+        kill -9 "$(cat "$PIDFILE")" 2>/dev/null
+    fi
+    rm -f "$PIDFILE"
+}
+
+case "$1" in
+    start)   start ;;
+    stop)    stop ;;
+    restart) stop; sleep 1; start ;;
+    status)  if is_running; then echo "$NAME running (pid $(cat "$PIDFILE"))"; else echo "$NAME stopped"; fi ;;
+    *)       echo "Usage: $0 {start|stop|restart|status}"; exit 1 ;;
+esac
